@@ -159,7 +159,7 @@ def sha256(b: bytes) -> str:
 
 def clean_data_dir() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    for name in (drill.DISK_NAME, drill.SNAPSHOT_NAME, drill.WAL_NAME, drill.FOOTPRINT_NAME):
+    for name in (drill.DISK_NAME, drill.SNAPSHOT_NAME, drill.WAL_NAME, drill.FOOTPRINT_NAME, drill.META_NAME):
         try:
             (DATA_DIR / name).unlink()
         except FileNotFoundError:
@@ -309,6 +309,12 @@ def scenario_a(proc_holder: dict) -> None:
     check("A WAL 回放：COMMIT 8192 块", len(rep.commits) == PART_BLOCKS, f"commits={len(rep.commits)}")
     check("A WAL 回放：COMPLETE 记录存在且 match", rep.complete and rep.complete.get("match") is True)
     check("A WAL 累计记账字节=32MiB", rep.write_bytes_total == drill.PART_LEN)
+    gen = (final.get("sample") or {}).get("generation")
+    check("A 样盘代次已生成且 WAL INIT 绑定同一代次",
+          bool(gen) and rep.init and rep.init.get("generation") == gen,
+          f"sample.gen={str(gen)[:12]} wal.gen={str(rep.init and rep.init.get('generation'))[:12]}")
+    check("A sample.meta 已落盘且代次一致",
+          json.loads((DATA_DIR / drill.META_NAME).read_text()).get("generation") == gen)
 
 
 def scenario_b() -> None:

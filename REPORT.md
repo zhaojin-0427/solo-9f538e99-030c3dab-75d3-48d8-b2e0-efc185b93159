@@ -6,23 +6,118 @@
 > 可强停服务；用写前日志从原卷重启续搬；新址与原分区逐字节相同才报完成并显示新起址与
 > 前面腾出范围；镜像之外持久盘占用峰值 ≤ 36 MiB，页面报告峰值与累计写入字节；
 > Docker Compose 启动；交付前核对并实跑三类场景。
+>
+> 本次迭代（修复）：迁移完成后点「重置样盘」，重置已改动数据卷、尚未返回时强停，
+> 重启后页面把刚生成的样盘报成已迁移。要求：用随仓 64 MiB 样盘右移 1 MiB，分别在
+> 搬完 300 块暂停后与迁移完成后重置；重置已改动数据卷尚未返回时强停并用原卷重启，
+> 重启后或按旧盘面实际进度续搬/如实显示完成，或回到与首次生成逐字节一致、可重新
+> 迁移的样盘；重置成功返回后重启必须能开始新迁移；迁移中直接强停仍能凭原 WAL
+> 续搬；重置和恢复期间镜像外持久盘占用峰值 ≤ 36 MiB（临时分区副本计入）；
+> Docker Compose 启动迁移页，附本地强停复现脚本。
 
-**结论**：应用与编排交付物已完成；自动化端到端实测 **116 项断言全部通过**，覆盖
-正常迁移、暂停读块（含原址被覆盖的字节级证据）、SIGKILL 强停后 WAL 重启续搬；
-页面“强停服务”按钮链路另行手工验证通过；镜像外持久占用峰值实测 **≈32.95 MiB**
-（上限 36 MiB，余量 ≈3.05 MiB），全量迁移累计写入 **33,554,432 B（32 MiB）**。
-
-**环境限制（如实说明）**：本次工作所在的智能体沙箱本身是无特权容器，没有
-`docker`/`docker compose` 二进制、没有 `/var/run/docker.sock`，且 `unshare -U`
-被禁止（无法 rootless 运行守护进程），因此 **`docker compose build/up` 未能在该
-沙箱内实际执行**。作为等价验证，我用与 Compose 完全相同的启动命令
-（`python app.py`、`DATA_DIR` 指向项目 `data/`——即 compose 中 `./data:/data`
-的宿主机目录、`AUTO_RESUME=true`）在本机 Python 3.11 + Flask 3.1.3 下实跑了
-全部场景，强停采用真实 `SIGKILL`（与 `docker compose kill` 等价）并重启同一
-数据目录。Dockerfile/compose 已通过 YAML 解析、依赖版本与路径核对；在有 Docker
-的主机上执行 `docker compose up --build -d` 即可按 README 复现。
+**结论**：重置强停缺陷已修复并实跑验证。修复后重启只会出现合法结果——旧盘面
+配旧 WAL（按实际进度续搬/如实显示完成），或与首次生成逐字节一致、可重新迁移的
+全新样盘；任何路径都不会把刚生成的样盘报成已迁移。自动化实测：**复现脚本
+R1–R5 共 164 项断言全部通过**（重置各相位强停、重置成功后重启、迁移中强停续搬、
+撒谎 WAL 兜底），**既有 A/B/C 回归 118 项断言全部通过**；重置/恢复期间镜像外
+占用峰值实测 ≈32.1–32.95 MiB（临时分区副本计入），全程 ≤ 36 MiB。
 
 ---
+
+## 0. 本次迭代：重置样盘中途强停的崩溃安全修复
+
+### 0.1 缺陷复现与根因
+
+**现象**：迁移完成（或暂停）后点「重置样盘」，在重置已改动数据卷、尚未返回时
+强停服务并用原卷重启，页面把刚生成的样盘报成「迁移完成 · 校验通过」。
+
+**根因**（修复前 `drill.py` 的 `reset()` 与 `_bootstrap()`）：
+
+1. 重置按 `样盘 → 副本 → WAL → 峰值` 顺序 unlink 后再重建。若强停落在
+   「样盘/副本已删、WAL 未删」窗口，重启时 `_bootstrap` 发现样盘缺失会
+   **重建全新样盘**，但旧 `wal.log` 还在盘上；
+2. WAL 与样盘之间没有任何代次关联：旧 WAL 含 `COMPLETE` 帧时，引导直接恢复
+   `done` 结果——**刚生成的样盘被报成已迁移**（本缺陷）；旧 WAL 是半成品时，
+   会在新样盘上“续搬”，跳过从未真正写入的“已提交”块，最终以校验失败/状态
+   撒谎收场；
+3. 另有一个占用隐患：`build_sample` 写 32 MiB 副本临时文件时旧副本可能仍在，
+   重置/恢复期间镜像外占用会瞬时计入 64 MiB，超 36 MiB 预算（临时分区副本
+   按需求须计入）。
+
+### 0.2 修复设计
+
+1. **样盘代次（generation）**：`build_sample()` 每次重建都生成随机代次，最后
+   一步原子发布 `sample.meta`（含代次与全盘 SHA-256）；`start()` 写 WAL `INIT`
+   时绑定当前代次。引导回放时 **WAL 代次 ≠ 样盘代次 ⇒ 旧 WAL 作废删除**。
+2. **重置删除顺序即崩溃安全协议**：先删样盘镜像（镜像一缺，重启必然整盘重建
+   并轮换代次），再删 WAL，最后删副本/代次/峰值。强停落在任意相位，重启只会
+   得到「旧盘面+旧 WAL 如实续搬/完成」或「全新样盘」两种合法结果。
+3. **盘面内容兜底校验**（覆盖代次文件丢失、旧版本数据目录）：
+   - 续搬前：WAL 已提交块的新址内容逐块与搬迁前副本核对，不符即作废 WAL；
+   - 报完成前：新址 32 MiB 哈希与副本哈希核对，不符即作废 WAL（绝不谎报完成）；
+   - 无可用 WAL 时：盘面与首次生成逐字节一致（有 `sample.meta` 时整盘 64 MiB
+     哈希核对，否则回退旧分区 32 MiB 比对），不一致说明留有迁移痕迹却无从
+     续搬，重建确定性样盘。
+4. **占用预算**：`build_sample` 写副本临时文件前先删旧副本，避免 32+32 MiB
+   双倍计入；采样器本就计入副本临时文件（临时分区副本计入），重置/恢复期间
+   峰值实测 ≈32.1 MiB。
+5. **测试钩子 `RESET_STEP_DELAY_MS`**（默认 0，正常运行无停顿）：让重置在
+   窗口⓪（受理未改卷）/①（样盘已删 WAL 仍在）/②（卷已清空）/③（已重建未返回）
+   各停留对应毫秒，使强停可确定性打进「已改动数据卷、尚未返回」的窗口。
+   Compose 下用 `RESET_STEP_DELAY_MS=3000 docker compose up -d` 开启。
+6. **复现脚本** `scripts/repro_reset_kill.py`（native/docker 双模式）+
+   `scripts/repro_reset_kill.sh`：R1–R5 全自动化实跑。
+
+### 0.3 实测结果（复现脚本 R1–R5，全部右移 1 MiB）
+
+运行方式：`PMD_PYTHONPATH=/tmp/pylibs PMD_SERVER_PYTHON=/usr/bin/python3 \
+python3 scripts/repro_reset_kill.py --mode native`（沙箱无 Docker，见 0.4 限制；
+原生模式与 Compose 同一入口 `python app.py`、同一 `DATA_DIR=./data`，SIGKILL
+与 `docker compose kill` 等价）。完整日志 `docs/repro-reset-kill-run.log`，
+逐条断言 `docs/evidence/reset-kill-summary.json`。
+
+| 场景 | 布置 | 强停窗口 | 重启后实测结果 |
+| --- | --- | --- | --- |
+| R1 | 搬完 300 块暂停后重置 | ① 样盘已删、WAL（300 提交）仍在 | `ready`：代次轮换、旧 WAL 作废、盘面与副本逐字节一致；随后重新迁移至 `done` ✓ |
+| R1b | 暂停 300 块后重置 | ⓪ 受理未改卷 | 按旧盘面实际进度续搬：回放 300 块 → `done`，新址哈希==副本 ✓ |
+| R2 | 迁移完成后重置 | ① 样盘已删、含 COMPLETE 的 WAL（979,266 B）仍在 | `ready`（**修复前此处报 done**）：陈旧 WAL 作废；整盘 64 MiB 与生成器逐块比对一致；重新迁移至 `done` ✓ |
+| R2b | 迁移完成后重置 | ③ 已重建未返回 | `ready` 全新样盘，代次轮换 ✓ |
+| R3 | 重置成功返回后强停重启 | — | `ready` 且代次保持不变（重置成果跨重启留存）；用复原样盘开始并完成新迁移 ✓ |
+| R4 | 迁移中直接强停（254 块已提交） | — | 凭原 WAL 续搬（`replayed=254`、`committed_validated=true`）至 `done`，跨重启记账 32 MiB；完成后再强停，重启如实显示 `done`（完成结果经重启复核）✓ |
+| R5a | 旧版本现场：无代次 WAL + 全新样盘 | — | `ready`：撒谎 WAL 作废（旧版本在此报已迁移）✓ |
+| R5b | 代次吻合但盘面被掉包（COMPLETE 变体） | — | `ready`：完成校验复核戳穿，WAL 作废 ✓ |
+| R5c | 代次吻合但盘面被掉包（300 块部分提交） | — | `ready`：续搬前逐块核对戳穿，WAL 作废 ✓ |
+
+每个场景均断言：重启后状态如实（`ready`⇒盘面与首次生成一致；`done`⇒新址
+32 MiB 哈希==副本；续搬⇒WAL 已提交块与盘面一致），且**重置/恢复期间镜像外
+占用峰值 ≤ 36 MiB**（实测：重置+重建窗口峰值表观 33,554,870 B ≈ 32.01 MiB，
+含 32 MiB 副本临时文件；带 WAL 的恢复窗口峰值分配 34,553,856 B ≈ 32.95 MiB）。
+
+既有回归（`scripts/e2e_native.py`，新增 2 条代次断言）：**118/118 通过**
+（A 正常迁移 shift=3、B 暂停读块 shift=5、C 强停续搬 shift=2），证据
+`docs/evidence/summary.json`。
+
+### 0.4 本次迭代顺带修复的计量缺陷
+
+实跑中发现并重验：`reset()` 原先在删除文件**之前**调用 `sampler.reset_peak()`，
+采样器会在文件删除前把旧峰值重新写回 `footprint.json`，而重建后的新峰值若与
+旧值相等则不再落盘——重置后峰值记录文件可能缺失（时序相关）。已将
+`reset_peak()` 移到清卷完成之后，使“重置和恢复期间”的峰值（含副本临时文件）
+被确定性计量并跨重启保留（修复后实测：重置返回后 `footprint.json` 必存在，
+峰值 33,554,870 B）。
+
+### 0.5 限制（如实说明）
+
+- 本沙箱无 Docker 守护进程/socket，`--mode docker`（`docker compose kill/up`）
+  未能在沙箱内实跑；已用与 Compose 完全相同的启动方式完成进程级全量实测
+  （真实 SIGKILL + 同卷重启）。Compose 文件已加入 `RESET_STEP_DELAY_MS`
+  透传（默认 0），需在有 Docker 的主机执行一次
+  `python3 scripts/repro_reset_kill.py --mode docker` 做容器级确认。
+- 强停验证到进程级 SIGKILL；未模拟主机断电（断电场景建议补目录 fsync，
+  见第 5 节）。
+
+---
+
 
 ## 1. 交付物
 
@@ -35,8 +130,9 @@
 | `Dockerfile` | `python:3.12-slim` + `Flask==3.1.3`，`DATA_DIR=/data`，单进程启动 |
 | `docker-compose.yml` | 服务 `partition-move-drill`：`5000:5000`、`./data:/data`、健康检查、`AUTO_RESUME=true` |
 | `requirements.txt` | `Flask==3.1.3`（与本机实测版本一致） |
-| `scripts/e2e_native.py` | 三场景端到端实测（标准库；自动拉起/强杀/重启服务；116 条断言；证据落盘） |
+| `scripts/e2e_native.py` | 三场景端到端实测（标准库；自动拉起/强杀/重启服务；118 条断言；证据落盘） |
 | `scripts/run_e2e_native.sh` | 本机实测入口（缺 Flask 时尝试 pip 安装） |
+| `scripts/repro_reset_kill.py` / `.sh` | 重置强停复现 R1–R5（native/docker 双模式；164 条断言） |
 | `README.md` | 运行与操作手册、API、设计说明、限制 |
 | `docs/evidence/summary.json` 等 | 最后一次全绿运行的逐条断言与状态快照 |
 | `docs/e2e-native-run.log`、`docs/e2e-server*.log`、`docs/manual-demo-server.log` | 实测控制台与服务日志 |
@@ -193,10 +289,10 @@ CMD `python app.py`；镜像内 `PYTHONDONTWRITEBYTECODE=1`。
   完全相同）。脚本在 `127.0.0.1:5000` 自行拉起 `python app.py` 子进程，
   每场景间调 `/api/reset`；场景 C 用 `proc.kill()`（SIGKILL，returncode=-9）
   强停并在同一 `DATA_DIR=/workspace/data` 重启新进程。
-- 最后一次干净运行（2026-12-08 21:56:39–21:57:57）：
-  **`实测断言：116 通过 / 0 失败`**，退出码 0；逐条结果见
+- 最后一次干净运行（2026-12-09 00:14:17–00:15:43，含本次修复）：
+  **`实测断言：118 通过 / 0 失败`**，退出码 0；逐条结果见
   `docs/evidence/summary.json`，完整日志 `docs/e2e-native-run.log`
-  （116 个 `[PASS]`、0 个 `[FAIL]`）。
+  （118 个 `[PASS]`、0 个 `[FAIL]`）。
 
 ### 3.2 场景 A：正常迁移（S=3 MiB，全量）
 
@@ -350,9 +446,12 @@ docker compose up -d                   # WAL 回放自动续搬；观察 /api/st
 
 1. **Docker Compose 未在本沙箱实跑**（环境无 Docker 守护进程/socket、
    无特权且禁用 user namespace）。Compose/Dockerfile 已做静态与依赖核对，
-   应用层用同一入口、同一数据布局完成了含真实 SIGKILL 重启的全量实测；
-   仍需在具备 Docker 的主机执行一次 `docker compose up --build` 做最终
-   容器级确认（预期无差异：代码不依赖 Linux 特有行为，仅用 stdlib + Flask）。
+   应用层用同一入口、同一数据布局完成了含真实 SIGKILL 重启的全量实测
+   （A/B/C 118 条 + R1–R5 164 条断言）；复现脚本支持 `--mode docker`
+   （`docker compose kill/up`），仍需在具备 Docker 的主机执行一次
+   `docker compose up --build` 与
+   `python3 scripts/repro_reset_kill.py --mode docker` 做最终容器级确认
+   （预期无差异：代码不依赖 Linux 特有行为，仅用 stdlib + Flask）。
 2. **未做真实浏览器自动化**（沙箱无浏览器）。前端通过 `node --check`、
    静态资源 200、API 全链路与 JSON 形状核对；页面交互逻辑经人工审查，
    但未在真实浏览器中点击渲染截图。
@@ -365,21 +464,25 @@ docker compose up -d                   # WAL 回放自动续搬；观察 /api/st
 5. 采用 Flask 内置服务器、单进程单副本（刻意保证引擎内存状态与迁移线程
    一致）；未引入 gunicorn/多 worker，也无认证/多租户，定位为本地教学演练。
 6. 强停验证到进程级 SIGKILL（与 `docker compose kill` 等价），未模拟
-   主机断电/磁盘写故障；每块数据与 WAL 均 fsync，协议按崩溃恢复设计。
+   主机断电/磁盘写故障；每块数据与 WAL 均 fsync，协议按崩溃恢复设计
+   （断电级持久化还可补：文件 rename 后的目录 fsync）。
 7. 本次未创建 git commit（用户未要求提交）；全部交付物在 `/workspace`
    工作树中，`docs/evidence/` 与 `*.log` 按 `.gitignore` 规则不进 git
    跟踪，但文件均在磁盘上可供查阅。
 
 ## 6. 交付前核对
 
-- `python3 -m py_compile`（drill.py / app.py / scripts/e2e_native.py）通过；
-  `node --check static/app.js` 通过；`docker-compose.yml` YAML 解析通过。
-- 全量 E2E：116/116 PASS（`docs/evidence/summary.json`）；
+- `python3 -m py_compile`（drill.py / app.py / scripts/e2e_native.py /
+  scripts/repro_reset_kill.py）通过；`node --check static/app.js` 通过；
+  `docker-compose.yml` YAML 解析通过。
+- 全量 E2E：118/118 PASS（`docs/evidence/summary.json`）；
+  重置强停复现 R1–R5：164/164 PASS（`docs/evidence/reset-kill-summary.json`）；
   手工强停按钮链路通过（`docs/manual-demo-server.log`）。
 - 运行期大文件（64 MiB 样盘、32 MiB 副本、WAL）与 `__pycache__` 已从
   `data/` 清理，仅保留 `data/.gitkeep`；首启自举已在空目录实测验证。
-- 无残留服务进程，5000/5001 端口已释放。
-- 工作树新增交付：`app.py`、`drill.py`、`requirements.txt`、
-  `Dockerfile`、`docker-compose.yml`、`.dockerignore`、`.gitignore`、
-  `README.md`、`REPORT.md`、`templates/`、`static/`、`scripts/`、
-  `data/.gitkeep`、`docs/`（证据与日志）。
+- 无残留服务进程，5000/5001/5011/5012 端口已释放。
+- 工作树交付：`app.py`、`drill.py`、`requirements.txt`、`Dockerfile`、
+  `docker-compose.yml`、`.dockerignore`、`.gitignore`、`README.md`、
+  `REPORT.md`、`templates/`、`static/`、`scripts/`（含新增
+  `repro_reset_kill.py` / `repro_reset_kill.sh`）、`data/.gitkeep`、
+  `docs/`（证据与日志）。

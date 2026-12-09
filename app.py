@@ -32,6 +32,9 @@ DATA_DIR = Path(os.environ.get("DATA_DIR", str(ROOT / "data")))
 PORT = int(os.environ.get("PORT", "5000"))
 AUTO_RESUME = os.environ.get("AUTO_RESUME", "true").strip().lower() in ("1", "true", "yes", "on")
 RESUME_INTERVAL_MS = int(os.environ.get("RESUME_INTERVAL_MS", "0") or 0)
+# 演练钩子：>0 时“重置样盘”在三个关键相位（删盘后/清卷后/重建后）各停留对应
+# 毫秒，供“重置已改动数据卷、尚未返回时强停”的复现脚本确定性命中窗口。
+RESET_STEP_DELAY_MS = int(os.environ.get("RESET_STEP_DELAY_MS", "0") or 0)
 
 app = Flask(
     __name__,
@@ -40,7 +43,12 @@ app = Flask(
 )
 app.config["JSON_AS_ASCII"] = False
 
-engine = Engine(DATA_DIR, auto_resume=AUTO_RESUME, resume_interval_ms=RESUME_INTERVAL_MS)
+engine = Engine(
+    DATA_DIR,
+    auto_resume=AUTO_RESUME,
+    resume_interval_ms=RESUME_INTERVAL_MS,
+    reset_step_delay_ms=RESET_STEP_DELAY_MS,
+)
 
 
 @app.get("/")

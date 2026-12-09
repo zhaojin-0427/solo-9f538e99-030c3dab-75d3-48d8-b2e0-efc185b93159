@@ -20,8 +20,21 @@
 持久化文件（都在镜像之外的 DATA_DIR）：
     sample-disk.img          64 MiB 样盘（不计入“镜像之外占用”）
     original-partition.bin   32 MiB 原分区逐字节副本（试读/完成校验基准）
-    wal.log                  写前日志（INIT / BLOCK_BEGIN / BLOCK_COMMIT / COMPLETE）
+    sample.meta              样盘代次（generation）：每次重建样盘轮换
+    wal.log                  写前日志（INIT / BLOCK_BEGIN / BLOCK_COMMIT / COMPLETE；
+                             INIT 记录所属样盘代次）
     footprint.json           跨重启保留的外部占用峰值
+
+重置的崩溃安全（修复“重置中途强停 → 重启把新样盘报成已迁移”）：
+    重置按「样盘镜像 → WAL → 副本/代次/峰值」顺序删除后再重建。样盘镜像一旦
+    缺失，重启必然整盘重建并轮换代次；WAL 绑定代次，旧代 WAL 对新样盘一律
+    作废。因此重置在任意时刻被强停，重启只会出现合法结果——旧盘面配旧 WAL
+    （按实际进度续搬 / 如实显示完成），或与首次生成逐字节一致的全新样盘
+    （可重新迁移）。即使代次文件缺失（旧版本数据目录），启动时还会用盘面
+    内容校验 WAL：续搬前逐块核对“WAL 已提交块的新址内容 == 搬迁前副本”，
+    报完成前核对“新址 32 MiB 哈希 == 副本哈希”，不符即作废 WAL；无可用
+    WAL 时若盘面旧分区与副本不一致（有迁移痕迹却无从续搬），则重建确定性
+    样盘。任何路径都不会把刚生成的样盘报成已迁移。
 """
 
 from __future__ import annotations
@@ -32,6 +45,7 @@ import os
 import struct
 import threading
 import time
+import uuid
 import zlib
 from collections import deque
 from dataclasses import dataclass, field
@@ -61,6 +75,7 @@ DISK_NAME = "sample-disk.img"
 SNAPSHOT_NAME = "original-partition.bin"
 WAL_NAME = "wal.log"
 FOOTPRINT_NAME = "footprint.json"
+META_NAME = "sample.meta"
 
 WAL_MAGIC = b"GSBWAL1"
 WAL_VERSION = 1
@@ -119,30 +134,47 @@ def gen_block(seed: int, tag: str, index: int) -> bytes:
 
 
 def build_sample(data_dir: Path, emit: Callable[[str, str], None] | None = None) -> dict[str, Any]:
-    """重建 64 MiB 样盘与 32 MiB 原分区副本。返回文件信息。"""
+    """重建 64 MiB 样盘、32 MiB 原分区副本，并轮换样盘代次。返回文件信息。
+
+    写入顺序即崩溃安全协议：样盘与副本各自经临时文件原子替换，最后才发布
+    ``sample.meta``（新代次）。副本临时文件写入前先删除旧副本——新旧副本
+    并存会让“镜像之外占用”瞬时计入 64 MiB，超出 36 MiB 预算；删除后若被
+    强停，下次启动因副本缺失会确定性重建，内容不变。
+    """
     data_dir.mkdir(parents=True, exist_ok=True)
     disk_path = data_dir / DISK_NAME
     snap_path = data_dir / SNAPSHOT_NAME
+    generation = uuid.uuid4().hex
 
     def log(level: str, msg: str) -> None:
         if emit:
             emit(level, msg)
 
     log("info", f"生成样盘 {DISK_NAME}（{DISK_SIZE // MiB} MiB）…")
-    # 先写临时文件再原子替换，避免中途被杀留下半截样盘
+    # 先写临时文件再原子替换，避免中途被杀留下半截样盘；
+    # 写盘同时计算全盘 SHA-256，供重启后“无 WAL 时盘面是否原封不动”的整盘核对。
     tmp_disk = data_dir / (DISK_NAME + ".tmp")
+    h_disk = hashlib.sha256()
     with open(tmp_disk, "wb") as f:
-        for a in range(FRONT_BLOCKS):
-            f.write(gen_block(0x100000000 + a, "FRONT", a))
-        for b in range(PART_BLOCKS):
-            f.write(gen_block(0x200000000 + b, "PART", b))
-        for t in range(TAIL_BLOCKS):
-            f.write(gen_block(0x300000000 + t, "TAIL", t))
+        for seed_base, tag, count in (
+            (0x100000000, "FRONT", FRONT_BLOCKS),
+            (0x200000000, "PART", PART_BLOCKS),
+            (0x300000000, "TAIL", TAIL_BLOCKS),
+        ):
+            for i in range(count):
+                blk = gen_block(seed_base + i, tag, i)
+                h_disk.update(blk)
+                f.write(blk)
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp_disk, disk_path)
 
     log("info", f"提取原分区副本 {SNAPSHOT_NAME}（{PART_LEN // MiB} MiB，偏移 {PART_START // MiB} MiB）…")
+    # 先删旧副本再写临时副本：二者并存期间会被占用采样器双倍计入（各 32 MiB）
+    try:
+        snap_path.unlink()
+    except FileNotFoundError:
+        pass
     tmp_snap = data_dir / (SNAPSHOT_NAME + ".tmp")
     h = hashlib.sha256()
     with open(disk_path, "rb") as src, open(tmp_snap, "wb") as dst:
@@ -158,10 +190,30 @@ def build_sample(data_dir: Path, emit: Callable[[str, str], None] | None = None)
         dst.flush()
         os.fsync(dst.fileno())
     os.replace(tmp_snap, snap_path)
+
+    # 最后发布样盘代次（原子替换）：meta 落盘即宣告新一代样盘生效，
+    # 旧代次 WAL 自此刻起对本样盘作废（启动回放时按代次判废）。
+    meta = {
+        "format": 1,
+        "generation": generation,
+        "created_at": now_iso(),
+        "disk_bytes": DISK_SIZE,
+        "snapshot_bytes": PART_LEN,
+        "part_sha256": h.hexdigest(),
+        "disk_sha256": h_disk.hexdigest(),
+    }
+    tmp_meta = data_dir / (META_NAME + ".tmp")
+    with open(tmp_meta, "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_meta, data_dir / META_NAME)
+    log("info", f"样盘代次已轮换：{generation[:8]}…（{META_NAME}）")
     return {
         "disk_bytes": disk_path.stat().st_size,
         "snapshot_bytes": snap_path.stat().st_size,
         "part_sha256": h.hexdigest(),
+        "generation": generation,
     }
 
 
@@ -356,21 +408,29 @@ class FootprintSampler(threading.Thread):
             files.append({"name": p.relative_to(self.dir).as_posix(), "size": size, "allocated": blocks})
         return {"apparent": apparent, "allocated": allocated, "files": files}
 
+    def _update_and_maybe_persist(self, m: dict[str, Any], force_persist: bool = False) -> None:
+        persist = force_persist
+        with self._lock:
+            self.current = m
+            if m["apparent"] > self.peak_apparent:
+                self.peak_apparent = m["apparent"]
+                persist = True
+            if m["allocated"] > self.peak_allocated:
+                self.peak_allocated = m["allocated"]
+                persist = True
+            peak_a, peak_al = self.peak_apparent, self.peak_allocated
+        if persist:
+            self._persist_peak(peak_a, peak_al)
+
+    def sample_now(self, force_persist: bool = False) -> None:
+        """同步采样一轮；重置结束处用 force_persist 保证峰值记录落盘。"""
+        self._update_and_maybe_persist(self.measure(), force_persist=force_persist)
+
     def run(self) -> None:
-        while not self._stop.wait(0.25):
-            m = self.measure()
-            persist = False
-            with self._lock:
-                self.current = m
-                if m["apparent"] > self.peak_apparent:
-                    self.peak_apparent = m["apparent"]
-                    persist = True
-                if m["allocated"] > self.peak_allocated:
-                    self.peak_allocated = m["allocated"]
-                    persist = True
-                peak_a, peak_al = self.peak_apparent, self.peak_allocated
-            if persist:
-                self._persist_peak(peak_a, peak_al)
+        while True:
+            self._update_and_maybe_persist(self.measure())
+            if self._stop.wait(0.25):
+                break
 
     def _persist_peak(self, apparent: int, allocated: int) -> None:
         tmp = self._stats_path.with_suffix(".json.tmp")
@@ -406,20 +466,26 @@ class FootprintSampler(threading.Thread):
 class Engine:
     """迁移状态机 + 后台工作线程。Flask 多线程下所有状态访问都经锁保护。"""
 
-    def __init__(self, data_dir: str | Path, auto_resume: bool = True, resume_interval_ms: int = 0):
+    def __init__(self, data_dir: str | Path, auto_resume: bool = True, resume_interval_ms: int = 0,
+                 reset_step_delay_ms: int = 0):
         self.dir = Path(data_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.disk_path = self.dir / DISK_NAME
         self.snapshot_path = self.dir / SNAPSHOT_NAME
         self.wal_path = self.dir / WAL_NAME
+        self.meta_path = self.dir / META_NAME
         self.auto_resume = auto_resume
         self.resume_interval_ms = max(0, int(resume_interval_ms))
+        # 演练钩子：>0 时重置在三个关键相位各停留对应毫秒，供“重置中途强停”复现
+        self.reset_step_delay_ms = max(0, int(reset_step_delay_ms))
 
         self.lock = threading.RLock()
         self.state = "booting"  # booting|ready|running|paused|recovering|done|error
         self.error: str | None = None
         self.bootstrapping = True
         self.part_sha256: str | None = None
+        self.generation: str | None = None
+        self._reset_in_progress = False
 
         self.run: dict[str, Any] | None = None
         self.result: dict[str, Any] | None = None
@@ -454,23 +520,160 @@ class Engine:
             return list(self.events)[-limit:][::-1]
 
     # ------------------------------------------------------------ bootstrap / recovery
+    def _load_meta(self) -> dict[str, Any]:
+        """读取样盘代次文件；缺失/损坏返回 {}（旧版本数据目录）。"""
+        try:
+            obj = json.loads(self.meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return obj if isinstance(obj, dict) else {}
+
+    def _disk_pristine(self, meta: dict[str, Any]) -> bool:
+        """盘面是否与首次生成逐字节一致。
+
+        有代次文件时做整盘 64 MiB 哈希核对（前部/尾部也必须是原始内容）；
+        旧版本数据目录没有 sample.meta，回退为旧分区 32 MiB 与副本比对。
+        """
+        expected = meta.get("disk_sha256")
+        if expected:
+            return sha256_file(self.disk_path) == expected
+        return self._hash_disk_region(PART_START) == self.part_sha256
+
+    def _hash_disk_region(self, start: int, length: int = PART_LEN) -> str:
+        h = hashlib.sha256()
+        with open(self.disk_path, "rb") as f:
+            f.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = f.read(min(1 << 20, remaining))
+                if not chunk:
+                    raise MigrationError("盘面读取短少")
+                h.update(chunk)
+                remaining -= len(chunk)
+        return h.hexdigest()
+
+    def _committed_mismatch(self, init: dict[str, Any], committed: set[int]) -> int | None:
+        """逐块核对 WAL 已提交块：盘面新址内容必须等于搬迁前副本对应块。
+
+        返回首个不符块号；全部属实时返回 None。init 非法返回 -1（视为不符）。
+        """
+        if not committed:
+            return None
+        try:
+            S = int(init.get("shift_mib"))
+        except (TypeError, ValueError):
+            return -1
+        if not (MIN_SHIFT_MIB <= S <= MAX_SHIFT_MIB):
+            return -1
+        new_start = PART_START + S * MiB
+        with open(self.disk_path, "rb") as df, open(self.snapshot_path, "rb") as sf:
+            for b in sorted(committed):
+                df.seek(new_start + b * BLOCK_SIZE)
+                disk_blk = df.read(BLOCK_SIZE)
+                sf.seek(b * BLOCK_SIZE)
+                snap_blk = sf.read(BLOCK_SIZE)
+                if disk_blk != snap_blk:
+                    return b
+        return None
+
+    def _discard_wal(self, reason: str) -> None:
+        try:
+            self.wal_path.unlink()
+        except FileNotFoundError:
+            pass
+        self.emit("warn", f"{reason}；wal.log 已作废删除")
+
+    def _open_read_fds(self) -> None:
+        self._close_read_fds()
+        self._snap_fd = os.open(self.snapshot_path, os.O_RDONLY)
+        self._ro_disk_fd = os.open(self.disk_path, os.O_RDONLY)
+
+    def _close_read_fds(self) -> None:
+        for attr in ("_snap_fd", "_ro_disk_fd"):
+            fd = getattr(self, attr)
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                setattr(self, attr, None)
+
     def _bootstrap(self) -> None:
         try:
-            self.emit("info", f"服务启动，数据目录 {self.dir}；回放写前日志…")
+            self.emit("info", f"服务启动，数据目录 {self.dir}；检查样盘并回放写前日志…")
+            rebuilt = False
+            meta: dict[str, Any] = {}
             if not self.disk_path.exists() or not self.snapshot_path.exists():
                 info = build_sample(self.dir, self.emit)
                 self.part_sha256 = info["part_sha256"]
+                self.generation = info["generation"]
+                rebuilt = True
             else:
                 self.part_sha256 = sha256_file(self.snapshot_path)
-            self._snap_fd = os.open(self.snapshot_path, os.O_RDONLY)
-            self._ro_disk_fd = os.open(self.disk_path, os.O_RDONLY)
+                meta = self._load_meta()
+                self.generation = meta.get("generation") or None
 
             replay = replay_wal(self.wal_path)
-            if replay.corrupt:
+            if replay.exists and replay.init is not None:
+                wal_gen = replay.init.get("generation")
+                if wal_gen != self.generation:
+                    # 典型现场：重置删除了样盘但还没来得及删 WAL 就被强停；
+                    # 重启重建了新一代样盘，旧 WAL 对新样盘一律作废。
+                    self._discard_wal(
+                        f"WAL 属于上一代样盘（WAL 代次 {str(wal_gen)[:8]}… ≠ 当前 "
+                        f"{str(self.generation)[:8]}…），重置曾被强停"
+                    )
+                    replay = WalReplay(exists=False)
+                elif replay.corrupt:
+                    raise MigrationError("wal.log 校验失败（损坏），请重置演练环境")
+            elif replay.corrupt:
                 raise MigrationError("wal.log 校验失败（损坏），请重置演练环境")
-            if replay.torn_tail and replay.valid_bytes > 0:
+
+            if replay.exists and replay.torn_tail and replay.valid_bytes > 0:
                 truncate_wal_tail(self.wal_path, replay.valid_bytes)
                 self.emit("warn", f"WAL 末尾存在残缺帧，已截断到 {replay.valid_bytes} 字节")
+
+            # 即使代次吻合，也用盘面内容验证 WAL 是否属实
+            # （覆盖代次文件丢失、旧版本数据目录等代次无法判废的现场）。
+            if replay.init is not None and replay.complete is None:
+                committed = replay.committed_blocks
+                bad = self._committed_mismatch(replay.init, committed)
+                if bad is not None:
+                    self._discard_wal(
+                        f"WAL 与盘面不符：已提交块 #{bad} 的新址内容与搬迁前副本不一致"
+                        "（重置/恢复曾被强停）"
+                    )
+                    replay = WalReplay(exists=False)
+            elif replay.init is not None and replay.complete is not None:
+                S = -1
+                try:
+                    S = int(replay.complete.get("shift_mib"))
+                except (TypeError, ValueError):
+                    S = -1
+                honest = (
+                    MIN_SHIFT_MIB <= S <= MAX_SHIFT_MIB
+                    and self._hash_disk_region(PART_START + S * MiB) == self.part_sha256
+                )
+                if not honest:
+                    self._discard_wal(
+                        "WAL 记载迁移已完成，但盘面新址与原分区副本不符"
+                        "（重置曾被强停留下的旧 WAL）；绝不让新样盘冒充已迁移"
+                    )
+                    replay = WalReplay(exists=False)
+
+            # 无可用 WAL 时，盘面必须与首次生成逐字节一致（pristine）；
+            # 否则说明数据卷留有迁移痕迹却无从续搬，重建确定性样盘。
+            if replay.init is None and replay.complete is None and not rebuilt:
+                if not self._disk_pristine(meta):
+                    self.emit(
+                        "warn",
+                        "数据卷留有迁移痕迹但没有可用 WAL：重建与首次生成逐字节一致的样盘",
+                    )
+                    info = build_sample(self.dir, self.emit)
+                    self.part_sha256 = info["part_sha256"]
+                    self.generation = info["generation"]
+
+            self._open_read_fds()
 
             if replay.init is not None and replay.complete is None:
                 committed = replay.committed_blocks
@@ -485,13 +688,14 @@ class Engine:
                     "wal_write_bytes": replay.write_bytes_total,
                     "torn_tail": replay.torn_tail,
                     "wal_bytes": self.wal_path.stat().st_size if self.wal_path.exists() else 0,
+                    "committed_validated": True,
                 }
                 self._adopt_run(init, committed, replay.write_bytes_total, recovered=True)
                 self.state = "recovering"
                 self.emit(
                     "warn",
                     f"发现未完成迁移（右移 {init.get('shift_mib')} MiB）：WAL 已提交 "
-                    f"{len(committed)}/{PART_BLOCKS} 块，在飞 {len(in_flight)} 块",
+                    f"{len(committed)}/{PART_BLOCKS} 块（已逐块与盘面核对），在飞 {len(in_flight)} 块",
                 )
                 if self.auto_resume:
                     self.emit("info", "AUTO_RESUME=true：使用写前日志从原卷继续搬迁（跳过已提交块，重放在飞块）")
@@ -520,7 +724,7 @@ class Engine:
                     "finished_at": replay.complete.get("finished_at"),
                 }
                 self.state = "done"
-                self.emit("success", "WAL 记录迁移已完成，新址与原分区 SHA-256 一致")
+                self.emit("success", "WAL 记录迁移已完成，且盘面新址经重启复核与原分区 SHA-256 一致")
             else:
                 self.state = "ready"
                 self.emit("success", "样盘就绪：待迁分区位于 8 MiB..40 MiB（8192 个 4 KiB 块）")
@@ -622,6 +826,7 @@ class Engine:
                 {
                     "run_id": run["run_id"],
                     "created_at": run["started_at"],
+                    "generation": self.generation,  # WAL 绑定当前样盘代次
                     "shift_mib": S,
                     "block_size": BLOCK_SIZE,
                     "disk_size": DISK_SIZE,
@@ -671,50 +876,87 @@ class Engine:
         self.emit("info", "继续迁移：按 WAL 已提交进度跳过完成块，续搬剩余块")
         return self.status()
 
+    def _delete_state_file(self, name: str) -> None:
+        try:
+            (self.dir / name).unlink()
+        except FileNotFoundError:
+            pass
+
+    def _clean_tmp_files(self) -> None:
+        for tmp in self.dir.glob("*.tmp"):
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+    def _reset_step_pause(self, phase: str) -> None:
+        """演练钩子：RESET_STEP_DELAY_MS>0 时在重置关键相位停留，供强停复现。"""
+        d = self.reset_step_delay_ms
+        if d <= 0:
+            return
+        self.emit("warn", f"RESET_STEP_DELAY_MS={d}：重置在「{phase}」故意停留，供强停复现")
+        time.sleep(d / 1000.0)
+
     def reset(self) -> dict[str, Any]:
         self._require_booted()
         with self.lock:
-            self.cancel_event.set()
-            self.gate.set()  # 唤醒可能停在暂停/节拍等待中的线程
-            worker = self.worker
-        if worker is not None and worker.is_alive() and worker is not threading.current_thread():
-            worker.join(timeout=15)
-        with self.lock:
-            self.cancel_event.clear()
-            self.gate.set()
-            for name in (DISK_NAME, SNAPSHOT_NAME, WAL_NAME, FOOTPRINT_NAME):
-                try:
-                    (self.dir / name).unlink()
-                except FileNotFoundError:
-                    pass
-            for tmp in self.dir.glob("*.tmp"):
-                try:
-                    tmp.unlink()
-                except OSError:
-                    pass
-            self.run = None
-            self.result = None
-            self.recovery_info = None
-            self.error = None
-            self.state = "booting"
-            self.bootstrapping = True
+            if self._reset_in_progress:
+                raise MigrationError("重置正在进行中，请稍候")
+            self._reset_in_progress = True
+        try:
+            with self.lock:
+                self.cancel_event.set()
+                self.gate.set()  # 唤醒可能停在暂停/节拍等待中的线程
+                worker = self.worker
+            if worker is not None and worker.is_alive() and worker is not threading.current_thread():
+                worker.join(timeout=15)
+            with self.lock:
+                self.cancel_event.clear()
+                self.gate.set()
+                self.run = None
+                self.result = None
+                self.recovery_info = None
+                self.error = None
+                self.state = "booting"
+                self.bootstrapping = True
+                self._close_read_fds()
+            self.emit("info", "重置：工作线程已停止，开始清理数据卷（样盘 → WAL → 副本/代次/峰值）")
+            self._reset_step_pause("窗口⓪：重置已受理、尚未改动数据卷")
+
+            # 删除顺序即崩溃安全协议：
+            #   1) 先删样盘镜像 —— 镜像一旦缺失，重启必然整盘重建并轮换样盘代次；
+            #   2) 再删 WAL —— WAL 记录所属样盘代次，旧代 WAL 对新样盘一律作废；
+            #   3) 最后删副本/代次/峰值记录。
+            # 强停落在任意位置，重启只会得到「旧盘面+旧 WAL 如实续搬/完成」或
+            # 「与首次生成逐字节一致的全新样盘」两种合法结果。
+            self._delete_state_file(DISK_NAME)
+            self._reset_step_pause("窗口①：样盘镜像已删、WAL 仍在")
+            for name in (WAL_NAME, SNAPSHOT_NAME, META_NAME, FOOTPRINT_NAME):
+                self._delete_state_file(name)
+            self._clean_tmp_files()
+            # 峰值记录从“清卷之后”重新计量：reset_peak 若放在删除前，采样器会在
+            # 删除前就把旧峰值重新写回 footprint.json，而重建后的新峰值若与旧值
+            # 相等则不再落盘，导致峰值记录丢失。放在此处可让“重置和恢复期间”的
+            # 峰值（含副本临时文件）被如实计量并跨重启保留。
             self.sampler.reset_peak()
-            if self._snap_fd is not None:
-                os.close(self._snap_fd)
-                self._snap_fd = None
-            if self._ro_disk_fd is not None:
-                os.close(self._ro_disk_fd)
-                self._ro_disk_fd = None
-        self.emit("info", "重置：停止工作线程并删除样盘/副本/WAL/峰值记录")
-        info = build_sample(self.dir, self.emit)
-        with self.lock:
-            self.part_sha256 = info["part_sha256"]
-            self._snap_fd = os.open(self.snapshot_path, os.O_RDONLY)
-            self._ro_disk_fd = os.open(self.disk_path, os.O_RDONLY)
-            self.bootstrapping = False
-            self.state = "ready"
-        self.emit("success", "重置完成，样盘与原分区副本已重建，可以开始新演练")
-        return self.status()
+            self.emit("info", "重置：数据卷已清空，开始重建 64 MiB 样盘与 32 MiB 副本")
+            self._reset_step_pause("窗口②：数据卷已清空、尚未重建")
+
+            info = build_sample(self.dir, self.emit)
+            with self.lock:
+                self.part_sha256 = info["part_sha256"]
+                self.generation = info["generation"]
+                self._open_read_fds()
+                self.bootstrapping = False
+                self.state = "ready"
+            # 重置窗口的占用峰值（含副本临时文件）立即落盘，跨重启保留
+            self.sampler.sample_now(force_persist=True)
+            self._reset_step_pause("窗口③：样盘已重建、重置尚未返回")
+            self.emit("success", "重置完成：样盘与首次生成逐字节一致，可以开始新演练")
+            return self.status()
+        finally:
+            with self.lock:
+                self._reset_in_progress = False
 
     # ------------------------------------------------------------ worker
     def _gate_wait(self) -> None:
@@ -1041,6 +1283,7 @@ class Engine:
                 "max_shift_mib": MAX_SHIFT_MIB,
                 "external_limit_bytes": EXTERNAL_LIMIT_BYTES,
                 "external_limit_mib": EXTERNAL_LIMIT_BYTES // MiB,
+                "reset_step_delay_ms": self.reset_step_delay_ms,
             },
             "sample": {
                 "disk_exists": self.disk_path.exists(),
@@ -1048,6 +1291,7 @@ class Engine:
                 "snapshot_exists": self.snapshot_path.exists(),
                 "snapshot_bytes": self.snapshot_path.stat().st_size if self.snapshot_path.exists() else 0,
                 "part_sha256": self.part_sha256,
+                "generation": self.generation,
             },
             "run": run_view,
             "result": result,
